@@ -27,6 +27,7 @@ from app.tools.product_tools import ProductTools
 from app.services.whatsapp_commerce import WhatsAppCommerce
 from app.services.whatsapp_followup import is_opt_out, record_opt_out
 from app.services.whatsapp_history import outbound_message_id, record_outbound_notice
+from app.services.whatsapp_referral import ad_referral, store_product_ref
 from app.services.remote_media import fetch_remote_image
 from app.schemas.ai import AiChatResponse
 from app.utils.object_id import parse_object_id
@@ -501,6 +502,7 @@ class WhatsAppService:
                                 customer_name=contacts_by_wa_id.get(from_phone),
                                 quoted_message_id=quoted_message_id,
                                 quoted_product_id=quoted_product_id,
+                                referral=ad_referral(message),
                             ), timeout=165 if message.get("type") == "image" else None)
                         except Exception as exc:
                             if message.get("type") != "image":
@@ -610,7 +612,7 @@ class WhatsAppService:
 
     async def _process_inbound_chat(
         self, *, business, message, text, from_phone, customer_name,
-        quoted_message_id, quoted_product_id,
+        quoted_message_id, quoted_product_id, referral=None,
     ):
         if message.get("type") == "image":
             await self.deliveries.update_one(
@@ -630,6 +632,11 @@ class WhatsAppService:
         # The tool-calling agent answers text when enabled for this customer;
         # photos keep the existing image-search flow.
         web_agent = WebAgent(self.sales_agent) if whatsapp_tools_enabled(from_phone) and not image_payload else None
+        if referral:
+            referral = await self._resolve_ad_product(business, referral)
+            # A reply to one of our photos is more specific than the ad.
+            if referral.get("product_id") and not quoted_product_id:
+                quoted_product_id = referral["product_id"]
         return await self.sales_agent.handle_external_chat(
             business=business,
             message=text,
@@ -647,10 +654,30 @@ class WhatsAppService:
                 "admin_media_id": admin_media_id,
                 "whatsapp_quoted_message_id": quoted_message_id,
                 "whatsapp_quoted_product_id": quoted_product_id,
+                **({"whatsapp_ad_referral": referral} if referral else {}),
             },
             quoted_product_id=quoted_product_id,
             web_agent=web_agent,
+            ad_referral=referral,
         )
+
+    async def _resolve_ad_product(self, business: dict, referral: dict) -> dict:
+        """Add the advertised product's id and name when the ad links to the store."""
+        product_ref = store_product_ref(referral, settings.ecommerce_storefront_url)
+        if not product_ref:
+            return referral
+        try:
+            product = await self.sales_agent.product_tools.get_product_details(
+                str(business["_id"]), product_ref["ref"],
+                product_ref["category"] or None, product_ref["subcategory"] or None,
+            )
+        except Exception as exc:
+            logger.warning("Ad product lookup failed (%s)", type(exc).__name__)
+            return referral
+        if product is None:
+            logger.info("Ad links to a store product that could not be found")
+            return referral
+        return {**referral, "product_id": str(product.id), "product_name": product.name}
 
     async def _rate_limited(self, from_phone: str) -> bool:
         now = datetime.now(timezone.utc)

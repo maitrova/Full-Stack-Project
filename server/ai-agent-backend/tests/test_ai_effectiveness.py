@@ -309,10 +309,10 @@ class AiEffectivenessTests(unittest.IsolatedAsyncioTestCase):
             SimpleNamespace(ecommerce_customization_url="https://maitrova.in/customize"),
         ):
             reply = self.agent._build_customization_response([item])
-        self.assertIn("Option 1", reply)
+        self.assertIn("1. Custom T-Shirt", reply)
         self.assertIn("https://maitrova.in/customize", reply)
-        self.assertIn("Option 2", reply)
-        self.assertIn("customization team will contact you", reply)
+        self.assertNotIn("Option 2", reply)  # only products are numbered: they match the photo captions
+        self.assertIn("send 'human' and our customization team will help you", reply)
 
     def test_live_catalogue_categories_are_not_limited_to_builtin_aliases(self):
         parser = IntentParser(SimpleNamespace(is_configured=False))

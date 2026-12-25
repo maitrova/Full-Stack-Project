@@ -1,8 +1,9 @@
 from functools import lru_cache
 import logging
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -155,6 +156,21 @@ class Settings(BaseSettings):
     def primary_mongodb_url(self) -> str:
         """Use an AI-specific override, then the parent server connection."""
         return self.mongodb_url or self.mongoose_url or "mongodb://localhost:27017/appdb"
+
+    @model_validator(mode="after")
+    def align_store_hosts(self):
+        """Customers should see one spelling of the store's address.
+
+        If the customization URL differs from the storefront only by "www."
+        (maitrova.in vs www.maitrova.in), use the storefront's host.
+        """
+        storefront = urlsplit(str(self.ecommerce_storefront_url or ""))
+        custom = urlsplit(str(self.ecommerce_customization_url or ""))
+        bare = lambda host: (host or "").lower().removeprefix("www.")
+        if storefront.hostname and custom.hostname and storefront.hostname != custom.hostname \
+                and bare(storefront.hostname) == bare(custom.hostname):
+            self.ecommerce_customization_url = urlunsplit(custom._replace(netloc=storefront.netloc))
+        return self
 
     @field_validator("debug", mode="before")
     @classmethod

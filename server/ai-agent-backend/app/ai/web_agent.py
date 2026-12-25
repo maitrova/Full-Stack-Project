@@ -308,6 +308,43 @@ def whatsapp_tools_enabled(phone: str) -> bool:
     return int(hashlib.sha256(str(phone).encode()).hexdigest(), 16) % 100 < percent
 
 
+# Bulk or group orders: the team quotes these, so the agent collects details.
+BULK_WORDS_RE = re.compile(
+    r"\b(?:bulk|wholesale|group order|uniforms?|university|universities|college|school|corporate|"
+    r"event|fest|club|farewell|freshers?)\b",
+    re.IGNORECASE,
+)
+BULK_QUANTITY_RE = re.compile(
+    r"\b(\d{2,5})\s*(?:(?:to|-|–)\s*\d{2,5}\s*)?"
+    r"(?:pcs|pieces?|nos|units|qty|t-?\s?shirts?|tees?|shirts?|hoodies?|jackets?|sweatshirts?|members|people|students|persons)\b",
+    re.IGNORECASE,
+)
+BULK_MIN_QUANTITY = 10
+BULK_ORDER_NOTE = (
+    "This looks like a bulk or group order (for a college, team, company or event, or 10+ pieces). The team quotes these, "
+    "so don't answer with single-piece designer prices alone. Collect what the team needs, asking only for what's still "
+    "missing, in one short message: which products and style (for example collar/polo or round-neck T-shirt, hoodie), "
+    "about how many of each, the design or logo (they can send it here), and the delivery city and date needed. Once you "
+    "know the products and quantities, call request_human with reason customization_quote and a summary of everything "
+    "they told you, and tell them the team will share the quote here."
+)
+
+
+def bulk_order_signal(message: str) -> bool:
+    """Whether the message reads like a bulk or group order."""
+    text = str(message or "")
+    if BULK_WORDS_RE.search(text):
+        return True
+    for match in BULK_QUANTITY_RE.finditer(text):
+        before = text[max(0, match.start() - 6):match.start()].lower()
+        # "size 42 shirts" and "₹499 tees" are sizes and prices, not quantities.
+        if re.search(r"(?:size|rs\.?|inr|₹|under|below|above)\s*$", before):
+            continue
+        if int(match.group(1)) >= BULK_MIN_QUANTITY:
+            return True
+    return False
+
+
 # The WhatsApp "Talk to a person" button (or the same words typed alone).
 TALK_TO_PERSON_RE = re.compile(r"^\s*talk to (?:a )?(?:person|human|someone)\s*[.!]*\s*$", re.IGNORECASE)
 # Turns where a person may be needed: offer the button with the reply.
@@ -343,6 +380,32 @@ def whatsapp_reply_language(message: str, state: dict) -> dict[str, str]:
         state["reply_language"] = detected
         return detected
     return state.get("reply_language") or detect_customer_language(message, settings.whatsapp_default_language)
+
+
+WHATSAPP_STORE_INFO_RULE = (
+    "- Use search_store_info for any policy or store question. Answer as the store, in 1-3 short sentences with the exact "
+    "numbers the passages give (hours, days, fees). Don't mention \"the policy\", \"the passages\" or what they do or don't "
+    "say, and never add a \"Source:\" line. Share a page link only when the shopper asks for details or must open the page "
+    "to do something. If the passages don't give what they asked (for example an exact delivery charge or whether COD "
+    "works for their pin code), say plainly that it's shown at checkout or that the team can confirm, and offer to ask the team."
+)
+
+# A reply line that is only a source citation, e.g. "Source: https://…".
+SOURCE_LINE_RE = re.compile(r"^\s*(?:sources?|reference|full policy)\s*:\s*https?://\S+\s*$", re.IGNORECASE | re.MULTILINE)
+
+
+# A reply saying something isn't available: photos attached to it look like
+# the thing they asked for.
+NOT_FOUND_REPLY_RE = re.compile(
+    r"\b(?:couldn't find|could not find|can't find|don't have|do not have|not available|isn't available|"
+    r"aren't available|no (?:\w+ ){0,2}(?:in stock|available)|out of stock|don't sell|do not sell)\b",
+    re.IGNORECASE,
+)
+
+
+def strip_source_lines(reply: str) -> str:
+    """Drop citation-only lines; on WhatsApp they read like a system message."""
+    return re.sub(r"\n{3,}", "\n\n", SOURCE_LINE_RE.sub("", reply)).strip()
 
 
 WHATSAPP_CART_RULES = """Cart rules (WhatsApp):
@@ -1141,7 +1204,11 @@ class WebAgent:
 
         system_prompt = self._system_prompt(business, message, channel, state)
         context_block = self._context_block(payload.page_context or {}, page_product, earlier, current_user, channel)
-        user_turn = f"{context_block}\n\n[Shopper message]\n{message}"
+        if whatsapp and bulk_order_signal(message):
+            state["bulk_order"] = True
+        if whatsapp and state.get("bulk_order") and not state.get("handoff_requested"):
+            context_block += "\n" + BULK_ORDER_NOTE
+        user_turn =f"{context_block}\n\n[Shopper message]\n{message}"
         history = [
             item
             for turn in (state.get("recent_turns") or [])[-6:]
@@ -1245,16 +1312,18 @@ class WebAgent:
             state["add_requested_last_turn"] = True
         reply = self._clean_reply(reply)
         if whatsapp:
-            reply = self.sales_agent._compact_whatsapp_reply(reply)
+            reply = self.sales_agent._compact_whatsapp_reply(strip_source_lines(reply))
         shown = [session.products[product_id] for product_id in session.shown_ids]
         cart_turn = any(call["name"] in CART_TOOL_NAMES for call in session.tool_calls)
         # On WhatsApp every shown product is a photo message; a cart or link
         # reply naming a product shouldn't send its photo again.
-        if not shown and not (whatsapp and cart_turn):
+        if not shown and not (whatsapp and cart_turn) and not NOT_FOUND_REPLY_RE.search(reply):
+            # The model forgot [[show]] but named products. Only distinctive
+            # names count: "Hoodie" also matches "the hoodie options".
             lowered = reply.casefold()
             shown = [
                 product for product in session.products.values()
-                if product is not page_product and product.name.casefold() in lowered
+                if product is not page_product and len(product.name.split()) >= 2 and product.name.casefold() in lowered
             ][:4]
         if whatsapp:
             shown = shown[:3]  # each product is sent as its own photo
@@ -1376,7 +1445,10 @@ class WebAgent:
                 )
             elif section.startswith("Cart rules:"):
                 section = WHATSAPP_CART_RULES
-            lines = [line for line in section.split("\n") if not line.startswith("- Orders: call track_order")]
+            lines = [
+                WHATSAPP_STORE_INFO_RULE if line.startswith("- Use search_store_info") else line
+                for line in section.split("\n") if not line.startswith("- Orders: call track_order")
+            ]
             kept.append("\n".join(lines))
         kept.append(WHATSAPP_ORDER_RULES)
         prompt = "\n\n".join(kept)
@@ -1388,7 +1460,9 @@ class WebAgent:
             "Style for WhatsApp: plain text, no markdown headings or tables (*single asterisks* for bold are fine). "
             "Keep replies short: 1-4 sentences, or a numbered list of at most 3 products as \"1. Name - ₹price\". "
             "Each recommended product is also sent as a photo captioned \"Option 1\", \"Option 2\"…, in the same order as your "
-            "[[show: …]] line, so number your list in that order. Don't paste long links unless asked. End with at most one next step. "
+            "[[show: …]] line, so number your list in that order. Only show products you present in this reply: if you are asking "
+            "whether they want to see something, or saying an item isn't available, don't add a [[show: …]] line for it. "
+            "Don't paste long links unless asked. End with at most one next step. "
             f"Language: reply in {language['language']}. "
             + ("" if language["language"] == "English" else language["reply_instruction"])
         )
@@ -1434,7 +1508,7 @@ Facts rule (most important):
 - Every product fact, price, size, colour, availability, discount, policy detail, time period, fee, phone number, email, and link in your reply must come from a tool result in this conversation. Call a tool before answering any product or policy question, even when you think you know the answer.
 - If the tools don't return a fact, say you don't have that detail and offer to have the team confirm it. This includes whether the store offers a service (gift wrapping, express delivery, international shipping and so on): never say the store does or doesn't offer something unless a tool result says so. Never guess or use general knowledge about fabrics, brands, or typical store policies.
 - Use the "price" field as what the shopper pays. Mention a discount only when "original_price" and "discount_percent" are present.
-- Customizable products: say "starts at ₹<price>" for the blank garment and that printing is added based on the design and shown in the designer. Use the per-size prices for a specific size. Don't quote listing_price as the cost.
+- Customizable products: say the custom product "starts at ₹<price>" and that printing is added based on the design and shown in the designer. Don't call it the "blank" price. Use the per-size prices for a specific size. Don't quote listing_price as the cost. If ready-made products of the same type were shown at a different price, say in one short line that ready-made ones are finished designs and custom ones are made to order with their own design, so prices differ.
 - Don't reveal stock counts. Say whether it is in stock and which sizes are available.
 
 Using tools:
@@ -1467,9 +1541,13 @@ Style: plain text only, no markdown headings, tables, or bold. Use short paragra
         lines.append(f"Today is {now.strftime('%A')}, {now.day} {now.strftime('%b %Y, %I:%M %p')} (India time).")
         if channel != "whatsapp":
             lines.append(f"Page: {page_context.get('page_type') or 'unknown'} {page_context.get('path') or ''}".strip())
+        ad = page_context.get("whatsapp_ad") if channel == "whatsapp" else None
+        if isinstance(ad, dict):
+            lines.extend(WebAgent._ad_lines(ad, page_product))
         if page_product is not None:
             details = json.dumps(WebAgent.product_summary(page_product, detailed=True), default=str, ensure_ascii=False)
-            lines.append(f"Product on this page: {page_product.name} (id {page_product.id}). Its full details (a tool result):\n{details}")
+            label = "Product in the ad" if isinstance(ad, dict) else "Product on this page"
+            lines.append(f"{label}: {page_product.name} (id {page_product.id}). Its full details (a tool result):\n{details}")
         elif page_context.get("page_type") == "product_detail":
             url_name = str(page_context.get("productName") or "").strip()
             lines.append(
@@ -1481,11 +1559,35 @@ Style: plain text only, no markdown headings, tables, or bold. Use short paragra
         if earlier:
             lines.append("Products shown earlier in this chat:")
             lines.extend(f"{index}. {product.name} (id {product.id})" for index, product in enumerate(earlier, 1))
-        if channel == "whatsapp":
+        if channel == "whatsapp" and earlier:
             lines.append("Channel: WhatsApp. \"Option N\" means the product in photo N of the last list (numbered as above).")
+        elif channel == "whatsapp":
+            lines.append("Channel: WhatsApp. No products have been shown in this chat yet: don't mention option numbers or an earlier list.")
         else:
             lines.append("Shopper is signed in." if current_user else "Shopper is a guest (not signed in).")
         return "\n".join(lines)
+
+    @staticmethod
+    def _ad_lines(ad: dict, ad_product: ProductPublic | None) -> list[str]:
+        """Context for a chat the shopper started by tapping one of our ads."""
+        lines = ["The shopper started this chat by tapping one of our ads, so WhatsApp sent a prefilled first message."]
+        if ad.get("headline"):
+            lines.append(f'Ad headline (written by the store): "{ad["headline"]}"')
+        if ad.get("body"):
+            lines.append(f'Ad text (written by the store): "{ad["body"]}"')
+        if ad_product is not None:
+            lines.append(
+                '"This", "it", "more info", the price, or photos mean the product in the ad below. Don\'t ask which '
+                "product they mean: answer about it straight away (price, sizes, colours, link, customization if it is "
+                f"customizable) and end with [[show: {ad_product.id}]] so its photo is sent."
+            )
+        elif ad.get("headline") or ad.get("body"):
+            lines.append(
+                '"This", "more info", the price, or photos mean what the ad promotes. Don\'t ask which product they mean: '
+                'find it with search_products using the ad\'s words (product_type "customizable" if the ad is about printing '
+                "or custom designs) and answer about the best matches. Ask only if nothing matches."
+            )
+        return lines
 
     @staticmethod
     def _clean_reply(reply: str) -> str:
@@ -1526,7 +1628,7 @@ Style: plain text only, no markdown headings, tables, or bold. Use short paragra
                 if float(product.price) != min(size_prices):
                     summary["listing_price"] = product.price
             summary["pricing_note"] = (
-                "price is the blank garment price in the designer (it can differ by size). Printing cost is added "
+                "price is the custom product's starting price in the designer (it can differ by size). Printing cost is added "
                 "based on the design's images and text and is shown in the designer before checkout."
             )
         for key in ("colors", "color", "fabric", "fit", "sleeve", "pattern", "style", "occasions", "gender"):
@@ -1591,7 +1693,10 @@ Style: plain text only, no markdown headings, tables, or bold. Use short paragra
                 state["selected_product_id"] = shown[0].id
         if page_product is not None:
             state["selected_product_id"] = page_product.id
-            state["selected_from_page"] = True
+            # On WhatsApp the "page" product is the ad's product: it stays
+            # selected for later turns instead of being cleared with the page.
+            if conversation.get("channel") != "whatsapp":
+                state["selected_from_page"] = True
         if session.handoff:
             state["handoff_requested"] = True
             state["handoff_context"] = session.handoff

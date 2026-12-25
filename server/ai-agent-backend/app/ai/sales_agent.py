@@ -621,7 +621,11 @@ class SalesAgent:
             ai_text, products, media_mode = presentation
             response_goal = "product photos or link"
         elif re.fullmatch(r"(?:this|that|same) (?:product|item|one)", payload.message.lower().strip()) and not follow_up:
-            ai_text = "Which one do you mean? Reply to its photo or send the option number, and I'll help with that item."
+            ai_text = (
+                "Which one do you mean? Reply to its photo or send the option number, and I'll help with that item."
+                if updated_state.get("recommended_product_ids") or conversation.get("recommended_product_ids") else
+                "Which product do you mean? Send its name or link, or tell me what you're looking for (for example, a hoodie)."
+            )
             response_goal = "clarify an ambiguous product reference without repeating recommendations"
         elif retry_options:
             retry_intent = self._intent_from_state(updated_state, intent)
@@ -1141,6 +1145,7 @@ class SalesAgent:
         inbound_metadata: dict | None = None,
         quoted_product_id: str | None = None,
         web_agent=None,
+        ad_referral: dict | None = None,
     ) -> AiChatResponse:
         """Handle a message from an external channel (WhatsApp).
 
@@ -1209,12 +1214,31 @@ class SalesAgent:
                 }},
             )
 
+        if ad_referral:
+            # Kept so later turns, and the team, know which ad started the chat.
+            ad_state = dict(conversation.get("conversation_state", {}))
+            ad_state["ad_referral"] = {**ad_referral, "received_at": datetime.now(timezone.utc).isoformat()}
+            conversation["conversation_state"] = ad_state
+            await self.conversation_repository.collection.update_one(
+                {"_id": conversation["_id"], "business_id": business["_id"]},
+                {"$set": {"conversation_state.ad_referral": ad_state["ad_referral"]}},
+            )
+
+        # Only the tools agent reads the ad as page context. The rules agent
+        # treats page products as temporary and would drop it on the next turn;
+        # quoted_product_id above already pins the product for it.
+        page_context = {}
+        if ad_referral and web_agent is not None:
+            page_context = {"whatsapp_ad": ad_referral}
+            if ad_referral.get("product_id"):
+                page_context["product_id"] = ad_referral["product_id"]
         request = AiChatRequest(
             message=message,
             conversation_id=str(conversation["_id"]),
             image_url=image_url,
             image_data=image_data,
             image_mime_type=image_mime_type,
+            page_context=page_context,
         )
         if web_agent is not None and not (image_url or image_data):
             response = await web_agent.handle_chat(
@@ -2310,39 +2334,36 @@ class SalesAgent:
         products: list[ProductPublic],
         reference_received: bool = False,
     ) -> str:
+        # Numbered lines here must only be products: each product is also sent
+        # as a photo captioned "Option N", so other numbered choices confuse it.
         designer_url = str(settings.ecommerce_customization_url or "").strip()
+        has_link = designer_url.startswith("https://")
+        intro = (
+            "Thanks for the photo! We can print this design for you."
+            if reference_received else
+            "Yes, we can print your own design."
+        )
         if not products:
             lines = [
-                "I can help with your custom design, but I couldn't verify a matching base product in chat.",
+                f"{intro} Which product would you like it on (for example a T-shirt or hoodie), and how many pieces do you need?",
             ]
-            if designer_url.startswith("https://"):
-                lines.append(f"Option 1: Open the customization page and choose a base product: {designer_url}")
-            lines.append("Option 2: Send 'human' and our customization team will contact you.")
+            if has_link:
+                lines.append(f"You can also choose a product and design it yourself here: {designer_url}")
+            lines.append("Or send 'human' and our customization team will help you.")
             return "\n".join(lines)
 
-        if reference_received:
-            intro = (
-                "Yes, we can use this as your design reference. Choose a customizable base product below; "
-                "after you choose, I'll send its designer link."
-            )
-        else:
-            intro = (
-                "Yes, you can create your own design. Choose a base product below; after you choose, "
-                "I'll send its designer link."
-            )
-        lines = [intro]
-        if designer_url.startswith("https://"):
-            lines.append(f"Option 1: Open the customization page: {designer_url}")
+        lines = [f"{intro} You can have it printed on:"]
         for index, product in enumerate(products, start=1):
-            price = product.sale_price if product.sale_price is not None else product.price
             colors = product.attributes.get("colors") or []
-            color_text = f" - colors: {', '.join(str(value) for value in colors[:4])}" if colors else ""
-            stock_text = "available" if product.stock > 0 else "out of stock"
-            lines.append(
-                f"{index}. {product.name} - starts at {verified_price_text(product)} - {stock_text}{color_text}"
-            )
-        lines.append("In the designer, choose the product, size, color, and add your image or text.")
-        lines.append("Option 2: If you need help, send 'human' and our customization team will contact you.")
+            color_text = f" ({', '.join(str(value) for value in colors[:4])})" if colors else ""
+            stock_text = "" if product.stock > 0 else " - out of stock"
+            lines.append(f"{index}. {product.name} - starts at {verified_price_text(product)}{color_text}{stock_text}")
+        lines.append("Printing cost depends on your design and is shown in the designer before checkout.")
+        lines.append(
+            "Reply with the option number and I'll send its designer link."
+            + (f" All custom products: {designer_url}" if has_link else "")
+        )
+        lines.append("Need 10 or more pieces? Tell me how many, or send 'human' and our customization team will help you.")
         return "\n".join(lines)
 
     def _build_customization_selection_response(self, product: ProductPublic) -> str:
