@@ -102,9 +102,13 @@ jobs:
           port: ${{ secrets.VPS_PORT }}
           password: ${{ secrets.VPS_PASSWORD }}
           script: |
-            rm -rf /tmp/backend
-            echo "✅ Cleaned up old backend helm chart"
-
+             if [ -d /tmp/ai-agent ]; then
+                rm -rf /tmp/backend
+                echo "✅ Cleaned up old AI agent Helm chart"
+             else
+                echo "⏭️ Directory does not exist. Skipping cleanup."
+             fi
+        
       - name: Copy Backend Helm chart to VPS
         uses: appleboy/scp-action@v0.1.7
         with:
@@ -160,8 +164,12 @@ jobs:
           port: ${{ secrets.VPS_PORT }}
           password: ${{ secrets.VPS_PASSWORD }}
           script: |
-            rm -rf /tmp/frontend
-            echo "✅ Cleaned up old frontend helm chart"
+              if [ -d /tmp/ai-agent ]; then
+                rm -rf /tmp/frontend
+                echo "✅ Cleaned up old AI agent Helm chart"
+              else
+                echo "⏭️ Directory does not exist. Skipping cleanup."
+              fi
 
       - name: Copy Frontend Helm chart to VPS
         uses: appleboy/scp-action@v0.1.7
@@ -209,8 +217,12 @@ jobs:
           port: ${{ secrets.VPS_PORT }}
           password: ${{ secrets.VPS_PASSWORD }}
           script: |
-            rm -rf /tmp/ai-agent
-            echo "✅ Cleaned up old AI agent helm chart"
+              if [ -d /tmp/ai-agent ]; then
+                rm -rf /tmp/ai-agent
+                echo "✅ Cleaned up old AI agent Helm chart"
+              else
+                echo "⏭️ Directory does not exist. Skipping cleanup."
+              fi
 
       - name: Copy AI agent Helm chart to VPS
         uses: appleboy/scp-action@v0.1.7
