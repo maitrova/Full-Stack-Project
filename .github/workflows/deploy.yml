@@ -102,7 +102,7 @@ jobs:
           port: ${{ secrets.VPS_PORT }}
           password: ${{ secrets.VPS_PASSWORD }}
           script: |
-             if [ -d /tmp/ai-agent ]; then
+             if [ -d /tmp/backend ]; then
                 rm -rf /tmp/backend
                 echo "✅ Cleaned up old AI agent Helm chart"
              else
@@ -164,7 +164,7 @@ jobs:
           port: ${{ secrets.VPS_PORT }}
           password: ${{ secrets.VPS_PASSWORD }}
           script: |
-              if [ -d /tmp/ai-agent ]; then
+              if [ -d /tmp/frontend ]; then
                 rm -rf /tmp/frontend
                 echo "✅ Cleaned up old AI agent Helm chart"
               else
