@@ -428,7 +428,11 @@ Customer message:
         # Variant selection is deterministic catalogue data. Support both
         # explicit requests ("size M", "waist 32") and short follow-ups
         # such as "XL" after recommendations.
-        size = self._extract_size(text) or conversation_state.get("size")
+        size = self._extract_size(text)
+        if not size and (live_category or alias_category):
+            # Only beside a garment: "add XL to cart" is not a new search.
+            size = self._extract_garment_size(text)
+        size = size or conversation_state.get("size")
         fabric = self._first_match(
             text,
             [
@@ -629,7 +633,15 @@ Customer message:
 
     @staticmethod
     def _normalize_category(category: str | None) -> str | None:
-        return normalize_category(category)
+        """Canonical garment name, keeping what the canonical list would lose:
+        "oversized" and categories the merchant defined ("phone cases")."""
+        text = re.sub(r"\s+", " ", str(category or "")).strip().lower()
+        if not text:
+            return None
+        canonical = normalize_category(text)
+        if canonical == "t-shirt" and re.search(r"\boversized\b", text):
+            return "oversized t-shirt"
+        return canonical or text
 
     @staticmethod
     def _extract_product_option(text: str, allow_bare_cardinal: bool = False) -> int | None:
@@ -1021,6 +1033,15 @@ Customer message:
         if re.fullmatch(r"\s*(?:XXXL|XXL|XL|XS|L|M|S|\d{2})\s*", normalized):
             return normalized.strip()
         return None
+
+    @staticmethod
+    def _extract_garment_size(text: str) -> str | None:
+        """A size without the word "size": "hoodie in XL", "black XL t-shirt".
+        Single letters need "in" before them, so "I'm" and "men's" are not sizes."""
+        match = re.search(r"(?<![\w'’])(XXXL|XXL|XL|XS)(?![\w'’])", text, re.IGNORECASE) or re.search(
+            r"\bin\s+(?:an?\s+)?([SML])(?![\w'’&-])", text, re.IGNORECASE,
+        )
+        return match.group(1).upper() if match else None
 
     @classmethod
     def _match_catalog_category(cls, text: str, categories: list[str]) -> str | None:

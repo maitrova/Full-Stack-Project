@@ -2262,7 +2262,7 @@ class SalesAgent:
         if intent.category:
             details.append(intent.category)
         style = str(intent.attributes.get("style") or "").strip()
-        if style and style.casefold() != str(intent.category or "").casefold():
+        if style and style.casefold() not in str(intent.category or "").casefold():
             details.append(style)
         pattern = str(intent.attributes.get("pattern") or "").strip()
         if pattern:

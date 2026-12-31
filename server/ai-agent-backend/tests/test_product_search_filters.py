@@ -101,6 +101,31 @@ class ProductSearchFilterTests(unittest.TestCase):
         self.assertEqual(intent.max_price, 2000)
         self.assertEqual(intent.size, "XL")
 
+    def test_size_beside_a_garment_is_a_filter(self):
+        parser = IntentParser.__new__(IntentParser)
+        for message, size in [
+            ("black XL t-shirt", "XL"),
+            ("oversized tshirts in m", "M"),
+            ("show hoodies in xxl", "XXL"),
+            ("I'm looking for men's shirts", None),
+            ("hoodies in small", "S"),
+            ("add XL to cart", None),
+        ]:
+            with self.subTest(message=message):
+                self.assertEqual(parser._parse_with_rules(message, {}).size, size)
+
+    def test_categories_outside_the_builtin_list_are_kept(self):
+        self.assertEqual(IntentParser._normalize_category("Phone Cases"), "phone cases")
+        self.assertEqual(IntentParser._normalize_category("Oversized T-Shirts"), "oversized t-shirt")
+        self.assertEqual(IntentParser._normalize_category("Men Shirts"), "shirt")
+        self.assertIsNone(IntentParser._normalize_category(" "))
+
+    def test_oversized_search_excludes_regular_tshirts(self):
+        intent = IntentParser.__new__(IntentParser)._parse_with_rules("show oversized tshirts", {})
+        filters = {"category": intent.category, "attributes": intent.attributes}
+        self.assertTrue(self.repository._matches(catalogue_product("a", "Oversized T-Shirts"), filters))
+        self.assertFalse(self.repository._matches(catalogue_product("b", "T-Shirts"), filters))
+
 
 class IntentGateWordBoundaryTests(unittest.TestCase):
     def make(self, name, category, **attributes):
