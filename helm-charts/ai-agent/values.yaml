@@ -68,6 +68,9 @@ envVars:
   WHATSAPP_FOLLOWUP_MODE: "off"
   WHATSAPP_FOLLOWUP_ALLOWLIST: ""
   WHATSAPP_FOLLOWUP_DELAY_HOURS: "4"
+  # Hoodie design previews (see OPERATIONS.md): off -> allowlist -> on.
+  WHATSAPP_DESIGN_PREVIEW_MODE: "off"
+  WHATSAPP_DESIGN_PREVIEW_ALLOWLIST: ""
   # Set to "order_update" once Meta approves the template.
   WHATSAPP_ORDER_UPDATE_TEMPLATE: ""
   ANTHROPIC_INPUT_COST_PER_MILLION: "0.10"

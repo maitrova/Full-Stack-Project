@@ -330,3 +330,19 @@ Sends only 09:00-21:00 IST, at most 20 per 5-minute pass, and once per customer 
 7 days. Skips customers who sent STOP, declined, ordered since, have an open handoff,
 or whose product is out of stock. Failed sends are not retried. Check results on
 `conversations.followup_status` (`sent` / `failed`).
+
+# WhatsApp design previews
+
+A customer who sends an image and asks for it on a hoodie gets a photo of it on our own
+mockup, in a colour that is in stock. Hoodie only, front or back. The picture is drawn
+by code (`design_render.py`), not by an image model, so it has no per-image cost.
+
+- `WHATSAPP_DESIGN_PREVIEW_MODE`: `off` (default), `allowlist` or `on`. Test with `allowlist` first.
+- `WHATSAPP_DESIGN_PREVIEW_ALLOWLIST`: comma-separated numbers for `allowlist` mode.
+
+Mockups and masks are downloaded from `ECOMMERCE_STOREFRONT_URL`. Colour stock comes from the
+product's colours (blank means no limit). Previews are kept 180 days in `whatsapp_admin_media`
+(`kind: design_preview`). If a preview can't be made or sent, the customer gets the designer
+link; those messages have `metadata.design_preview_failed` when sending was the problem.
+
+**Rollback:** `WHATSAPP_DESIGN_PREVIEW_MODE=off`.

@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import logging
 import re
@@ -1146,6 +1147,7 @@ class SalesAgent:
         quoted_product_id: str | None = None,
         web_agent=None,
         ad_referral: dict | None = None,
+        design_preview=None,
     ) -> AiChatResponse:
         """Handle a message from an external channel (WhatsApp).
 
@@ -1223,6 +1225,21 @@ class SalesAgent:
                 {"_id": conversation["_id"], "business_id": business["_id"]},
                 {"$set": {"conversation_state.ad_referral": ad_state["ad_referral"]}},
             )
+
+        if design_preview is not None:
+            # "Put this on a black hoodie" is answered with a picture; any other
+            # message returns None and continues below.
+            preview_response = await design_preview.handle(
+                business=business, conversation=conversation, message=message, metadata=inbound_metadata or {},
+                image=base64.b64decode(image_data) if image_data else None, quoted_product_id=quoted_product_id,
+            )
+            if preview_response is not None:
+                if inbound_metadata:
+                    await self.message_repository.collection.update_one(
+                        {"_id": parse_object_id(preview_response.customer_message.id), "business_id": business["_id"]},
+                        {"$set": {"metadata": inbound_metadata}},
+                    )
+                return preview_response
 
         # Only the tools agent reads the ad as page context. The rules agent
         # treats page products as temporary and would drop it on the next turn;

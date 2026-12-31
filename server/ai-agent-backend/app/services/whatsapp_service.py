@@ -25,6 +25,7 @@ from app.repositories.message_repository import MessageRepository
 from app.repositories.ecommerce_product_repository import EcommerceProductRepository
 from app.tools.product_tools import ProductTools
 from app.services.whatsapp_commerce import WhatsAppCommerce
+from app.services import design_preview
 from app.services.whatsapp_followup import is_opt_out, record_opt_out
 from app.services.whatsapp_history import outbound_message_id, record_outbound_notice
 from app.services.whatsapp_referral import ad_referral, store_product_ref
@@ -232,7 +233,21 @@ class WhatsAppClient:
                 image_reference = {"id": await self._upload_remote_image(image_url)}
             except (httpx.HTTPError, OSError, ValueError):
                 logger.warning("Could not convert remote WebP for WhatsApp; using public link")
+        return await self._send_image_reference(to, image_reference, caption, reply_to_message_id)
 
+    async def send_image_bytes(
+        self, to: str, content: bytes, caption: str | None = None, reply_to_message_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Send a picture we made ourselves (it has no public address)."""
+        if not self.is_configured:
+            logger.warning("WhatsApp image send skipped because access token or phone number id is missing")
+            return None
+        reference = {"id": await self._upload_image_bytes(content, "preview")}
+        return await self._send_image_reference(to, reference, caption, reply_to_message_id)
+
+    async def _send_image_reference(
+        self, to: str, image_reference: dict[str, str], caption: str | None, reply_to_message_id: str | None,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
@@ -382,6 +397,10 @@ class WhatsAppService:
         )
         self.message_repository = MessageRepository(database)
         self.client = WhatsAppClient()
+        self.design_preview = design_preview.DesignPreview(
+            database.whatsapp_admin_media, EcommerceProductRepository(self.ecommerce_database),
+            self.conversation_repository, self.message_repository,
+        )
 
     def verify_webhook(self, mode: str | None, token: str | None, challenge: str | None) -> str:
         if mode == "subscribe" and token and token == settings.whatsapp_verify_token and challenge is not None:
@@ -491,8 +510,13 @@ class WhatsAppService:
 
                         await self._show_typing(whatsapp_message_id)
                         image_ack = None
+                        ack_text = (
+                            design_preview.ACK_TEXT
+                            if design_preview.design_preview_enabled(from_phone) and design_preview.is_preview_request(text, True)
+                            else IMAGE_ACK_TEXT
+                        )
                         if message.get("type") == "image":
-                            image_ack = await self._acknowledge_image(from_phone, whatsapp_message_id)
+                            image_ack = await self._acknowledge_image(from_phone, whatsapp_message_id, ack_text)
                         try:
                             ai_response = await asyncio.wait_for(self._process_inbound_chat(
                                 business=business,
@@ -519,13 +543,13 @@ class WhatsAppService:
                             await self.deliveries.update_one(
                                 {"_id": whatsapp_message_id}, {"$set": failure_details}, upsert=True,
                             )
-                            await self._record_notice(from_phone, IMAGE_ACK_TEXT, image_ack, "photo_received")
+                            await self._record_notice(from_phone, ack_text, image_ack, "photo_received")
                             await self._send_image_failure(from_phone, whatsapp_message_id, type(exc).__name__)
                             processed += 1
                             continue
                         # Recorded now, once the customer's photo is in the chat to sit after.
                         await self._record_notice(
-                            from_phone, IMAGE_ACK_TEXT, image_ack, "photo_received",
+                            from_phone, ack_text, image_ack, "photo_received",
                             after_whatsapp_message_id=whatsapp_message_id,
                         )
                         await self.deliveries.update_one({"_id": whatsapp_message_id}, {"$set": {"response": ai_response.model_dump(mode="json")}}, upsert=True)
@@ -586,12 +610,12 @@ class WhatsAppService:
     async def _record_notice(self, to: str, text: str, sent, notice: str, **kwargs) -> None:
         await record_outbound_notice(self._history_database(), to, text, sent, notice, **kwargs)
 
-    async def _acknowledge_image(self, to: str, message_id: str) -> dict | None:
+    async def _acknowledge_image(self, to: str, message_id: str, text: str = IMAGE_ACK_TEXT) -> dict | None:
         """Send the photo acknowledgement once; returns what was sent, or None if it went earlier."""
         delivery = await self.deliveries.find_one({"_id": message_id}) or {}
         if delivery.get("image_ack_sent"):
             return None
-        sent = await self.client.send_text(to, IMAGE_ACK_TEXT, message_id)
+        sent = await self.client.send_text(to, text, message_id)
         if not sent:
             raise RuntimeError("WhatsApp sender is not configured")
         await self.deliveries.update_one(
@@ -659,6 +683,7 @@ class WhatsAppService:
             quoted_product_id=quoted_product_id,
             web_agent=web_agent,
             ad_referral=referral,
+            **({"design_preview": self.design_preview} if design_preview.design_preview_enabled(from_phone) else {}),
         )
 
     async def _resolve_ad_product(self, business: dict, referral: dict) -> dict:
@@ -919,6 +944,10 @@ class WhatsAppService:
 
     async def _send_primary_response(self, to: str, message_id: str, response) -> tuple[dict | None, str]:
         body = response.ai_message.content
+        preview = response.ai_message.metadata.get("design_preview")
+        if preview:
+            sent, body = await self._send_design_preview(to, message_id, response, preview)
+            return (sent, "design_preview") if sent else (await self.client.send_text(to, body, message_id), "text")
         kind, choices = self._interactive_plan(response)
         try:
             if kind == "buttons":
@@ -928,6 +957,25 @@ class WhatsAppService:
         except httpx.HTTPStatusError:
             logger.warning("Interactive WhatsApp reply failed; falling back to text")
         return await self.client.send_text(to, body, message_id), "text"
+
+    async def _send_design_preview(self, to: str, message_id: str, response, preview: dict) -> tuple[dict | None, str]:
+        """Send the preview with the reply as its caption. If the picture can't be
+        sent, returns the text to send instead, and the inbox copy says the same."""
+        try:
+            media = await self.deliveries.database.whatsapp_admin_media.find_one({"_id": preview["media_id"]})
+            sent = await self.client.send_image_bytes(to, bytes(media["data"]), response.ai_message.content, message_id)
+            if sent:
+                return sent, response.ai_message.content
+        except Exception as exc:
+            logger.warning("WhatsApp design preview send failed (%s)", type(exc).__name__)
+        try:
+            await self.message_repository.collection.update_one(
+                {"_id": parse_object_id(response.ai_message.id)},
+                {"$set": {"content": preview["fallback"], "message_type": "text", "metadata.design_preview_failed": True}},
+            )
+        except Exception as exc:
+            logger.warning("Could not correct the inbox copy of a failed preview (%s)", type(exc).__name__)
+        return None, preview["fallback"]
 
     def _message_text(self, message: dict[str, Any]) -> str | None:
         message_type = message.get("type")

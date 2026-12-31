@@ -124,6 +124,10 @@ class Settings(BaseSettings):
     whatsapp_followup_mode: str = "off"
     whatsapp_followup_allowlist: str = ""
     whatsapp_followup_delay_hours: float = 4
+    # Preview photo of the customer's image on our hoodie: "off", "allowlist"
+    # (only the numbers below, for testing) or "on".
+    whatsapp_design_preview_mode: str = "off"
+    whatsapp_design_preview_allowlist: str = ""
 
     model_config = SettingsConfigDict(
         # When this service lives at server/ai-agent-backend, also read server/.env.

@@ -644,6 +644,24 @@ class EcommerceProductRepository:
             "updated_at": document.get("updatedAt") or now,
         }
 
+    async def get_design_base(self, slug: str) -> dict | None:
+        """What a design preview needs about a customizable product: its photos
+        by side, colours with their stock, sizes in stock and starting price."""
+        document = await self.customization_collection.find_one({"slug": slug})
+        if document is None:
+            return None
+        stocked = [item for item in document.get("sizePricing") or [] if int(item.get("stock") or 0) > 0]
+        prices = [float(item["price"]) for item in stocked if item.get("price")]
+        price = min(prices) if prices else float(document.get("basePrice") or 0)
+        currency = str(document.get("currency") or "INR")
+        return {
+            "views": {str(view.get("code") or "").lower(): view for view in document.get("views") or []},
+            "colors": [item for item in document.get("colors") or [] if item.get("label") and item.get("value")],
+            "sizes": [str(item["size"]) for item in stocked if item.get("size")],
+            "price_text": f"₹{price:g}" if currency == "INR" else f"{currency} {price:g}",
+            "url": self._customization_product_url(document),
+        }
+
     def _normalize_customization(self, document: dict, business_id: str) -> dict:
         size_pricing = document.get("sizePricing") or []
         price = float(document.get("basePrice") or 0)
